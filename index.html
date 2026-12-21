@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BD Road Crash Blackspot Screener</title>
+<style>
+  :root{--ink:#17202a;--mut:#5d6d7e;--acc:#b03a2e;--bg:#f7f8f9;--card:#fff;--line:#e3e8ec}
+  *{box-sizing:border-box} body{margin:0;font:16px/1.55 system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+  main{max-width:920px;margin:0 auto;padding:28px 18px 60px}
+  h1{font-size:1.7rem;margin:0 0 6px} .sub{color:var(--mut);margin:0 0 20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+  label{font-size:.85rem;color:var(--mut);display:block;margin-bottom:4px}
+  input,textarea{width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;font:inherit}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+  button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 22px;font:inherit;cursor:pointer;margin-top:14px}
+  table{width:100%;border-collapse:collapse;font-size:.93rem}
+  th,td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line)}
+  th:first-child,td:first-child{text-align:left}
+  .warn{background:#fdf2e9;border:1px solid #f0d9bd;border-radius:8px;padding:10px 14px;font-size:.9rem}
+  canvas{width:100%;height:180px;display:block}
+  .sig{color:var(--acc);font-weight:600}
+</style>
+</head>
+<body>
+<main>
+  <h1>BD Road Crash Blackspot Screener</h1>
+  <p class="sub">Sliding-window scan + severity weighting + Empirical Bayes correction
+  to rank crash blackspots along a highway corridor — instead of just counting crashes,
+  which rewards random spikes (regression-to-the-mean).</p>
+
+  <div class="card">
+    <div class="grid">
+      <div><label>Corridor length (km)</label><input id="corridor" type="number" value="20" min="1" step="0.5"></div>
+      <div><label>AADT (vehicles/day)</label><input id="aadt" type="number" value="14000" min="100" step="100"></div>
+      <div><label>Years of crash data</label><input id="years" type="number" value="3" min="1" step="1"></div>
+      <div><label>Window length (km)</label><input id="win" type="number" value="0.5" min="0.1" step="0.1"></div>
+    </div>
+    <div style="margin-top:12px">
+      <label>Crash data — one per line: <code>chainage_km,severity</code> (fatal / serious / minor / pdo).
+      Pre-filled with a <strong>synthetic</strong> sample (planted clusters near km 4.2, 11.7, 16.9).</label>
+      <textarea id="data" rows="7"></textarea>
+    </div>
+    <button id="run">Screen blackspots</button>
+  </div>
+
+  <div class="card">
+    <canvas id="chart" width="880" height="180"></canvas>
+    <div id="out"></div>
+  </div>
+
+  <p class="warn"><strong>Honesty note:</strong> the sample data is synthetic, and the safety
+  performance function coefficients are illustrative — a real screening needs a locally
+  calibrated SPF and verified crash records (e.g. police / RHD data). Educational screening
+  tool only; not a substitute for a road safety audit.</p>
+</main>
+<script>
+"use strict";
+// --- synthetic sample (seeded, labelled as such in the UI) ---
+function mulberry(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd=mulberry(42), gauss=()=> (rnd()+rnd()+rnd()+rnd()-2)/2;
+const pick=(p)=>{const r=rnd();let s=0;const names=["fatal","serious","minor","pdo"];for(let i=0;i<4;i++){s+=p[i];if(r<s)return names[i]}return "pdo"};
+let sample=[];
+for(let i=0;i<55;i++) sample.push([+(rnd()*20).toFixed(2),pick([.06,.2,.44,.3])]);
+for(const [c,n,p] of [[4.2,16,[.1,.3,.4,.2]],[11.7,13,[.25,.35,.3,.1]],[16.9,9,[.05,.2,.45,.3]]])
+  for(let i=0;i<n;i++) sample.push([+Math.min(19.99,Math.max(0,c+gauss()*0.26)).toFixed(2),pick(p)]);
+sample.sort((a,b)=>a[0]-b[0]);
+document.getElementById("data").value=sample.map(r=>r.join(",")).join("\n");
+
+// --- core method (mirrors blackspot.py) ---
+const W={fatal:10,serious:5,minor:2,pdo:1};
+function poissonSF(n,lam){ if(n<=0)return 1; let term=Math.exp(-lam),cdf=term;
+  for(let i=1;i<n;i++){term*=lam/i;cdf+=term} return Math.max(0,1-cdf); }
+function screen(crashes,corridor,aadt,years,winKm){
+  const predicted=0.35*Math.pow(aadt/1000,0.85)*winKm*years; // illustrative SPF
+  const k=0.35, w=1/(1+k*predicted), windows=[];
+  for(let s=0;s+winKm<=corridor+1e-9;s+=0.1){
+    const inWin=crashes.filter(c=>c[0]>=s&&c[0]<s+winKm);
+    const obs=inWin.length, weighted=inWin.reduce((a,c)=>a+W[c[1]],0);
+    const eb=w*predicted+(1-w)*obs;
+    windows.push({start:+s.toFixed(2),end:+(s+winKm).toFixed(2),obs,weighted,
+      fatal:inWin.filter(c=>c[1]==="fatal").length,predicted,eb,
+      excess:eb-predicted,p:poissonSF(obs,predicted)});
+  }
+  const score=x=>x.excess*(x.obs?x.weighted/x.obs:0);
+  const ranked=[];
+  for(const x of windows.filter(x=>x.obs>=3&&x.excess>0).sort((a,b)=>score(b)-score(a))){
+    if(ranked.some(c=>x.start<c.end&&c.start<x.end))continue;
+    ranked.push(x); if(ranked.length>=10)break;
+  }
+  return {windows,ranked,predicted};
+}
+function run(){
+  const corridor=+document.getElementById("corridor").value,
+        aadt=+document.getElementById("aadt").value,
+        years=+document.getElementById("years").value,
+        winKm=+document.getElementById("win").value;
+  const crashes=document.getElementById("data").value.trim().split("\n")
+    .map(l=>l.split(",").map(s=>s.trim()))
+    .filter(p=>p.length>=1&&!isNaN(+p[0]))
+    .map(p=>[+p[0],(p[1]||"pdo").toLowerCase()]);
+  const {windows,ranked,predicted}=screen(crashes,corridor,aadt,years,winKm);
+  // chart: severity-weighted crashes per window vs chainage
+  const cv=document.getElementById("chart"),ctx=cv.getContext("2d");
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const maxY=Math.max(...windows.map(x=>x.weighted),1),pad=34;
+  ctx.strokeStyle="#b03a2e";ctx.lineWidth=2;ctx.beginPath();
+  windows.forEach((x,i)=>{const px=pad+(x.start+x.end)/2/corridor*(cv.width-2*pad),
+    py=cv.height-24-x.weighted/maxY*(cv.height-48); i?ctx.lineTo(px,py):ctx.moveTo(px,py)});
+  ctx.stroke();ctx.fillStyle="#5d6d7e";ctx.font="12px system-ui";
+  ctx.fillText("severity-weighted crashes per window",pad,16);
+  for(let km=0;km<=corridor;km+=Math.ceil(corridor/10))
+    ctx.fillText(km+" km",pad+km/corridor*(cv.width-2*pad)-12,cv.height-6);
+  document.getElementById("out").innerHTML=
+    `<p>${crashes.length} crashes · SPF-predicted per window ≈ ${predicted.toFixed(2)} (illustrative SPF)</p>`+
+    (ranked.length?`<table><tr><th>Rank</th><th>Chainage (km)</th><th>Observed</th><th>Fatal</th>
+      <th>Weighted</th><th>EB expected</th><th>Excess</th><th>p-value</th></tr>`+
+      ranked.map((x,i)=>`<tr><td>${i+1}</td><td>${x.start.toFixed(1)}–${x.end.toFixed(1)}</td>
+        <td>${x.obs}</td><td>${x.fatal}</td><td>${x.weighted}</td><td>${x.eb.toFixed(2)}</td>
+        <td>${x.excess.toFixed(2)}</td><td class="${x.p<0.05?"sig":""}">${x.p<0.001?"<0.001":x.p.toFixed(3)}</td></tr>`).join("")+
+      `</table>`:`<p>No window stands out above the SPF prediction.</p>`);
+}
+document.getElementById("run").addEventListener("click",run); run();
+</script>
+</body>
+</html>
